@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>鲸点 · 主屏图标对照</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f7fc;color:#14244b;font:15px/1.55 system-ui,sans-serif}main{max-width:950px;margin:auto;padding:4vh 4vw}header,section,figure,nav{display:flex;align-items:center}header,nav{justify-content:space-between;gap:12px}h1{letter-spacing:.06em;margin:0;font-size:clamp(28px,4vw,42px)}p{margin:0;color:#62708c}button{font:inherit;color:inherit;background:none;border:1px solid #98a9c3;border-radius:30px;padding:6px 16px;cursor:pointer}section{gap:5%;margin:30px 0;justify-content:center}figure{margin:0;flex-direction:column;gap:10px;min-width:0}a{color:inherit;text-decoration:none}img{width:100%;display:block;border-radius:22.4%;box-shadow:0 4px 12px #0a2a5912}figcaption{font-weight:600}article{background:linear-gradient(145deg,#386786,#17264e);border-radius:22px;padding:20px;color:white;margin-top:24px}article section{margin:14px 0 6px;gap:10%}article img{width:var(--size,60px);max-width:23vw}article figcaption{font:13px system-ui;text-shadow:0 1px 3px #0a1f40}input{accent-color:#ffcf36;max-width:40%}footer{margin:22px 0;font-size:14px}.night{background:#0e1627;color:#f6f9ff}.night p{color:#afbed6}.night article{background:linear-gradient(145deg,#283047,#070b16)}summary{cursor:pointer}details section{max-width:520px;margin:20px auto}article img.ink, img.ink{background:white;padding:5%}article img.ink{padding:0}article figure:nth-child(2) img{background:white;border:calc(var(--size,60px)*.05) solid white}
+</style>
+<main>
+<header><div><h1>鲸点</h1><p>主屏图标对照</p></div><button onclick="document.body.classList.toggle('night')">切换底色</button></header>
+<article><nav><label for="size">调整尺寸</label><input id="size" type="range" min="29" max="84" value="60" oninput="this.closest('article').style.setProperty('--size',this.value+'px');document.querySelector('output').textContent=this.value+' px'"><output>60 px</output></nav>
+<section><figure><img src="whale.png" alt="蓝鲸"><figcaption>鲸点</figcaption></figure><figure><img src="whale-ink.png" alt="蓝白鲸鱼娘"><figcaption>鲸点</figcaption></figure><figure><img src="whale-color.png" alt="彩色鲸鱼娘"><figcaption>鲸点</figcaption></figure></section></article>
+<section>
+<figure><a href="whale.png"><img src="whale.png" alt="蓝鲸用鳍尖点亮金星"></a><figcaption>蓝鲸</figcaption></figure>
+<figure><a href="whale-ink.png"><img class="ink" src="whale-ink.png" alt="深蓝单色鲸鱼娘与鲸尾发夹"></a><figcaption>鲸鱼娘 · 单色</figcaption></figure>
+<figure><a href="whale-color.png"><img src="whale-color.png" alt="蓝发鲸鱼娘和金星发夹"></a><figcaption>鲸鱼娘 · 彩色</figcaption></figure>
+</section>
+<details><summary>早期草稿</summary><section><figure><a href="anime.png"><img src="anime.png" alt="兜帽版"></a></figure><figure><a href="whale-maid.png"><img src="whale-maid.png" alt="插画版"></a></figure><figure><a href="whale-chibi.png"><img src="whale-chibi.png" alt="Q版"></a></figure></section></details>
+<footer><p>点击大图查看原稿。单色版预览保留了 5% 的白边。</p></footer></main></html>

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/izumedonabe/TapSeek/security/advisories/new
+    about: 安全漏洞请通过私密安全公告通道上报，切勿在公开 Issue 披露细节。

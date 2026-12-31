@@ -1,0 +1,65 @@
+name: Bug Report
+description: 反馈 TapSeek 的异常行为、崩溃或兼容性问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先脱敏（**切勿贴出 API Key、配对文件私钥、WireGuard 私钥或 MCP Token**）。
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 清晰简洁地描述发生了什么，以及你预期的正常行为。
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开 TapSeek，进入...
+        2. 执行...
+        3. 观察到报错...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: 安装方式
+      options:
+        - SideStore（TapSeek-Full.ipa · Keep App Extensions）
+        - SideStore（TapSeek-Full.ipa · Choose/Remove Extensions）
+        - Xcode 源码自行编译
+        - 其他侧载工具
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 设备与系统版本
+      placeholder: "例如：iPhone 15 Pro / iOS 26.2 / TapSeek v0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 运行模式
+      options:
+        - 内置 Agent 模式（DeepSeek Harness）
+        - 纯 MCP Server 模式
+        - Mac 端 iua-mcp
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或截图（可选）
+      description: 可附上 App 内报错提示、「关于 TapSeek → 扩展与特性检测」状态或相关截图。

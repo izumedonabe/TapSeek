@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  swift-and-release-gate:
+    name: Swift Tests & iOS Release Gate
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode 26+ if available
+        run: |
+          LATEST_XCODE=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$LATEST_XCODE" ]; then
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+
+      - name: Build pinned DSH runtime bundle
+        run: scripts/build-runtime.sh
+
+      - name: Run Swift package unit tests
+        run: swift test --skip ProbeTests.testDownload
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: Experiments/LocalPeer/go.mod
+
+      - name: Run Go LocalPeer tests
+        run: |
+          cd Experiments/LocalPeer
+          go test -v ./...
+
+      - name: Run Mac MCP unit tests
+        run: PYTHONPATH="$PWD/Tools/iua-mcp" python3 -m unittest Tools/iua-mcp/test_iua_mcp.py -v
+
+      - name: Verify build-without-keyboard project transform
+        run: |
+          python3 -c "from pathlib import Path; import importlib.util; spec = importlib.util.spec_from_file_location('bwk', 'scripts/build-without-keyboard.py'); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); out = m.standard_project(Path('ios/IUA.xcodeproj')); assert len(out) > 1000"
+
+      - name: Unsigned iOS Release gate build
+        run: |
+          xcodebuild \
+            -project ios/IUA.xcodeproj \
+            -scheme IUA \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath .cache/derived-ci \
+            build
+          scripts/check-app.sh Release .cache/derived-ci/Build/Products/Release-iphoneos/IUA.app

@@ -1,0 +1,32 @@
+[package]
+name = "iua-coredevice-bridge"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+
+[lib]
+name = "iua_coredevice"
+crate-type = ["staticlib"]
+
+[dependencies]
+base64 = "0.22"
+idevice = { path = "../../.cache/idevice-src/idevice", default-features = false, features = [
+  "rustcrypto",
+  "remote_pairing",
+  "tunnel_tcp_stack",
+  "rsd",
+  "core_device",
+  "display_stream",
+  "dvt",
+  "tcp",
+] }
+plist = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "net", "time", "io-util", "sync"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

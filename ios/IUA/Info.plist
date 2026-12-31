@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+<key>CFBundleName</key><string>TapSeek</string>
+<key>CFBundleDisplayName</key><string>TapSeek</string>
+<key>NSSupportsLiveActivities</key><true/>
+<key>INAlternativeAppNames</key><array>
+<dict>
+<key>INAlternativeAppName</key><string>Agent</string>
+</dict>
+<dict>
+<key>INAlternativeAppName</key><string>智能体</string>
+</dict>
+<dict>
+<key>INAlternativeAppName</key><string>助手</string>
+</dict>
+</array>
+<key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+<key>CFBundleShortVersionString</key><string>0.1</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>UILaunchScreen</key><dict/>
+<key>UISupportedInterfaceOrientations</key><array>
+<string>UIInterfaceOrientationPortrait</string>
+</array>
+<key>UIBackgroundModes</key><array>
+<string>audio</string>
+<string>processing</string>
+</array>
+<key>BGTaskSchedulerPermittedIdentifiers</key><array>
+<string>$(PRODUCT_BUNDLE_IDENTIFIER).agent.*</string>
+</array>
+<key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
+<key>NSLocalNetworkUsageDescription</key><string>从你的 Mac 下载已固定版本的 DSH 运行包，并用于本机回环诊断。</string>
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+<key>NSRemindersFullAccessUsageDescription</key><string>按你在「设置 → 数据源与权限」中的授权，查询或管理你的提醒事项清单。</string>
+<key>NSCalendarsFullAccessUsageDescription</key><string>按你在「设置 → 数据源与权限」中的授权，查询或管理你的日历日程。</string>
+<key>NSContactsUsageDescription</key><string>按你在「设置 → 数据源与权限」中的授权，搜索或新建通讯录联系人。</string>
+<key>NSPhotoLibraryUsageDescription</key><string>按你在「设置 → 数据源与权限」中的授权，检索最近照片与截图并按需供 Agent 视觉读取。</string>
+<key>NSLocationWhenInUseUsageDescription</key><string>按你在「设置 → 数据源与权限」中的授权，单次获取当前位置用于查询附近信息与行程规划。</string>
+<key>NSMotionUsageDescription</key><string>按你在「设置 → 数据源与权限」中的授权，查询今日及近 7 天步数与步行距离。</string>
+<key>RuntimePin</key><string>$(DSH_SHA256)</string>
+<key>RuntimeCommit</key><string>$(DSH_COMMIT)</string>
+<key>RuntimeVersion</key><string>$(DSH_VERSION)</string>
+<key>RuntimeHost</key><string>$(DSH_HOST)</string>
+<key>RuntimeURL</key><string>$(DSH_URL)</string>
+<key>LSSupportsOpeningDocumentsInPlace</key><true/>
+<key>CFBundleDocumentTypes</key>
+<array>
+<dict>
+<key>CFBundleTypeName</key><string>RemotePairing File</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>LSItemContentTypes</key>
+<array>
+<string>io.tapseek.rppairing</string>
+<string>com.apple.property-list</string>
+</array>
+</dict>
+</array>
+<key>UTImportedTypeDeclarations</key>
+<array>
+<dict>
+<key>UTTypeConformsTo</key>
+<array>
+<string>com.apple.property-list</string>
+<string>public.data</string>
+</array>
+<key>UTTypeDescription</key><string>iOS RemotePairing File</string>
+<key>UTTypeIdentifier</key><string>io.tapseek.rppairing</string>
+<key>UTTypeTagSpecification</key>
+<dict>
+<key>public.filename-extension</key>
+<array>
+<string>rppairing</string>
+<string>mobiledevicepairing</string>
+</array>
+</dict>
+</dict>
+</array>
+</dict></plist>
