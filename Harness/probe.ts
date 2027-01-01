@@ -1557,18 +1557,25 @@ globalThis.dshHarness = {
 
       const parseAxMeta = (treeText: string): {
         isSelfApp: boolean
+        hasForegroundHeader: boolean
         foregroundBundleId: string | null
         foregroundAppName: string | null
+        foregroundPid: number | null
       } => {
         const text = String(treeText ?? '')
         let isSelfApp = text.includes('[SELF_APP_FOREGROUND')
+        let hasForegroundHeader = false
         let foregroundBundleId: string | null = null
         let foregroundAppName: string | null = null
-        const fgMatch = text.match(/ForegroundApp:\s*([^\s(]+)(?:\s*\("([^"]*)"(?:,\s*pid=\d+)?\))?/)
+        let foregroundPid: number | null = null
+        const fgMatch = text.match(/ForegroundApp:\s*([^\s(]+)(?:\s*\("([^"]*)"(?:,\s*pid=(\d+))?\)|\s*\(pid=(\d+)\))?/)
         if (fgMatch) {
+          hasForegroundHeader = true
           const bid = fgMatch[1]?.trim()
-          if (bid && bid !== 'unknown') foregroundBundleId = bid
+          if (bid && bid.toLowerCase() !== 'unknown') foregroundBundleId = bid
           if (fgMatch[2]) foregroundAppName = fgMatch[2]
+          const pidRaw = fgMatch[3] ?? fgMatch[4]
+          if (pidRaw) foregroundPid = Number(pidRaw)
         }
         if (!isSelfApp && foregroundBundleId) {
           const lower = foregroundBundleId.toLowerCase()
@@ -1576,7 +1583,7 @@ globalThis.dshHarness = {
             isSelfApp = true
           }
         }
-        return {isSelfApp, foregroundBundleId, foregroundAppName}
+        return {isSelfApp, hasForegroundHeader, foregroundBundleId, foregroundAppName, foregroundPid}
       }
 
       const computeAxSignature = (treeText: string): string => {
@@ -1729,7 +1736,18 @@ globalThis.dshHarness = {
         if (meta.isSelfApp && !expIsSelf) return false
         const bid = meta.foregroundBundleId?.toLowerCase() ?? ''
         const name = meta.foregroundAppName?.toLowerCase() ?? ''
-        if (bid && (bid === exp || bid.includes(exp))) return true
+        const looksLikeBundleId = exp.includes('.') && !/\s/.test(exp)
+        if (looksLikeBundleId) {
+          if (!bid) return false
+          if (bid === exp) return true
+          // Allow sideloaded Team-ID suffix (10-char alphanumeric) on exact base bundle ID only.
+          if (bid.startsWith(exp + '.')) {
+            const suffix = bid.slice(exp.length + 1)
+            if (/^[a-z0-9]{10}$/.test(suffix)) return true
+          }
+          return false
+        }
+        if (bid && bid === exp) return true
         if (name && (name === exp || name.includes(exp))) return true
         return false
       }
@@ -1742,7 +1760,7 @@ globalThis.dshHarness = {
             '单次预算：最多 16 次底层操作 / 30 秒超时，同一操作连续失败 2 次自动熔断。' +
             '内置操作感知无障碍缓存（2.5s 复用，任何变更操作自动失效）与自应用保护（前台为 IUA 时自动过滤聊天文本）。' +
             'ALL tap(x,y)/drag(x1,y1,x2,y2)/longPress(x,y) coordinates MUST use 0-1000 normalized coordinates (directly reuse @(x,y) from AX tree; NEVER convert to screenshot pixels). ' +
-            '建议打开不确定的 App 前先调用 iua.listApps(filter) 获取精确 bundleId，再调用 iua.launchApp(bundleIdOrName, {expectForeground?})。' +
+            '建议打开不确定的 App 前先调用 iua.listApps(filter) 获取精确 bundleId，再调用 iua.launchApp(bundleIdOrName, {expectForeground?})。若返回 [FOREGROUND_UNVERIFIED]（常见于微信文章 WebView 等子进程），说明 App 已拉起但前台进程身份未知，请直接原地 getScreenshot() + getAccessibilityTree() 观察当前页，切勿绕回桌面或重复启动。' +
             '常用方法：iua.listApps(filter?)、iua.launchApp(bundleIdOrName, {expectForeground?, timeoutMs?}?)、iua.home({verify?, expectForeground?}?)、' +
             'iua.getAccessibilityTree({maxElements?, filter?, showDiff?, legacyFallback?, fresh?})（仅当返回 AX_DEVICESAPP_UNAVAILABLE 报告当前页不支持 DevicesApp 时才传 legacyFallback: true）、' +
             'iua.find(query, {fresh?, allowSelfApp?}?)、iua.exists(query, {fresh?, allowSelfApp?}?)、' +
@@ -1751,8 +1769,8 @@ globalThis.dshHarness = {
             'iua.getScreenshot({region?}?)（配合 inspect(shot) 传给视觉模型）、iua.focus(target)、' +
             'iua.tap(x, y)、iua.tapBatch(pts)、iua.longPress(x, y, ms?)、iua.drag(x1, y1, x2, y2)、iua.scroll(dir, amount?)、' +
             'iua.typeText(text, {clear?: true}) 先聚焦目标，clear 为 true 时先清空。iua.getTextInputMode() 只读用户配置，不代表键盘已就绪。' +
-            'standard（默认）用 HID 输入 ASCII，其他文本用系统剪贴板，可能出现粘贴授权。iuaKeyboard 仅用用户选配的 IUA 键盘，未就绪时停止，禁止改用粘贴。' +
-            '不要自行修改输入设置或批准权限。输入后核对内容和空格，结果不明时不要重发。iua.pressKey(key) 发送回车后需核对是否提交。iua.wait(sec)。',
+            'standard（默认）用 HID 输入 ASCII，其他文本用系统剪贴板，可能出现粘贴授权。iuaKeyboard 仅用用户选配的 TapSeek 键盘，未就绪时停止，禁止改用粘贴。' +
+            '不要自行修改输入设置或批准权限。已确认目标页面/聊天对象且使用 iuaKeyboard 时，可在同一脚本内连续执行 await iua.typeText(text); await iua.pressKey("enter"); 并截屏验收（省去多一轮调用）；但微信本地搜索等需先看下拉联想的场景不要按回车。结果不明时禁止盲目重发。iua.wait(sec)。',
           parameters: {
             code: {
               type: 'string',
@@ -1808,7 +1826,9 @@ globalThis.dshHarness = {
             let succeeded = 0
             let failed = 0
             let lastError: string | null = null
-            let foregroundBundleId: string | null = sessionLastForegroundBundleId
+            // Keep current script's observed foreground strictly separate from prior turn's cache so
+            // an `unknown` AX surface is never misreported as the previous turn's app.
+            let currentForegroundBundleId: string | null = null
             let budgetExceeded = false
             let consecutiveFailureCutoff = false
             let lastObservedAxSig: string | null = null
@@ -1870,8 +1890,10 @@ globalThis.dshHarness = {
             const observeAxText = (text: string, opts?: {diffOnly?: boolean; filtered?: boolean}) => {
               const meta = parseAxMeta(text)
               if (meta.foregroundBundleId) {
-                foregroundBundleId = meta.foregroundBundleId
+                currentForegroundBundleId = meta.foregroundBundleId
                 sessionLastForegroundBundleId = meta.foregroundBundleId
+              } else if (meta.hasForegroundHeader) {
+                currentForegroundBundleId = null
               }
               if (opts?.diffOnly) {
                 if (pendingMutatingCheck !== null) {
@@ -1999,7 +2021,7 @@ globalThis.dshHarness = {
               },
               async launchApp(
                 bundleId: string,
-                opts?: {expectForeground?: string | boolean; timeoutMs?: number},
+                opts?: {expectForeground?: string | boolean; timeoutMs?: number; strict?: boolean},
               ) {
                 const target = String(bundleId)
                 const resText = (await callMutating('app_launch', {bundle_id: target})).text
@@ -2014,16 +2036,31 @@ globalThis.dshHarness = {
                   let delayMs = 150
                   let lastActual = 'unknown'
                   let lastSelf = false
+                  let lastBundleId: string | null = null
+                  let lastAppName: string | null = null
+                  let lastPid: number | null = null
                   while (true) {
-                    const tree = await iua.getAccessibilityTree({fresh: true})
+                    const tree = await iua.getAccessibilityTree({fresh: true, maxElements: 12})
                     const meta = parseAxMeta(tree)
                     lastSelf = meta.isSelfApp
-                    lastActual = meta.foregroundBundleId ?? meta.foregroundAppName ?? 'unknown'
+                    lastBundleId = meta.foregroundBundleId
+                    lastAppName = meta.foregroundAppName
+                    lastPid = meta.foregroundPid
+                    lastActual = lastBundleId ?? lastAppName ?? 'unknown'
                     if (foregroundMatches(meta, expected)) {
                       return `${resText}\n[foreground verified: ${lastActual}]`
                     }
                     const remaining = deadline - Date.now()
                     if (remaining <= 0) {
+                      if (!lastSelf && lastBundleId === null && lastAppName === null) {
+                        const pidNote = lastPid ? ` (pid=${lastPid})` : ''
+                        if (opts?.strict === true) {
+                          const errMsg = `FOREGROUND_UNVERIFIED: launched "${target}", but foreground is unknown${pidNote}`
+                          lastError = errMsg
+                          throw new Error(errMsg)
+                        }
+                        return `${resText}\n[FOREGROUND_UNVERIFIED: CoreDevice launched "${target}", but current screen process is unknown${pidNote} (often an in-app WebView/sub-process). Do NOT go Home or relaunch; call getScreenshot() + getAccessibilityTree() to inspect the current screen before tapping or typing.]`
+                      }
                       const errMsg = `LAUNCH_VERIFY_FAILED: expected foreground "${expected}", got "${lastActual}"${lastSelf ? ' (SELF_APP_FOREGROUND)' : ''}`
                       lastError = errMsg
                       throw new Error(errMsg)
@@ -2264,7 +2301,7 @@ globalThis.dshHarness = {
                 return (await callMutating('screen_press_key', {key: String(key)})).text
               },
               async home(opts?: {verify?: boolean; expectForeground?: string; timeoutMs?: number}) {
-                const prevFg = foregroundBundleId
+                const prevFg = currentForegroundBundleId ?? sessionLastForegroundBundleId
                 let resText = (await callMutating('screen_home', {})).text
                 const shouldVerify = opts?.verify !== false || Boolean(opts?.expectForeground)
                 if (shouldVerify) {
@@ -2368,7 +2405,7 @@ globalThis.dshHarness = {
               succeeded,
               failed,
               lastError,
-              foreground: foregroundBundleId,
+              foreground: currentForegroundBundleId,
             }
             if (stallDetected) summaryObj.stall = 'NO_PROGRESS_STALL'
             if (budgetExceeded) summaryObj.budgetExceeded = true

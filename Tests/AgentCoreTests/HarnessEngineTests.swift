@@ -1505,6 +1505,54 @@ final class HarnessEngineTests: XCTestCase {
     }
     XCTAssertFalse(res2.isError, "Expected stall guard script to complete with stall annotation, got: \(res2.output)")
     XCTAssertTrue(res2.output.contains("NO_PROGRESS_STALL"), "Expected NO_PROGRESS_STALL marker in: \(res2.output)")
+
+    // 3. Three-state launch verification: WebView unknown foreground returns FOREGROUND_UNVERIFIED
+    //    instead of falsely throwing LAUNCH_VERIFY_FAILED, and does NOT leak prior turn's foreground.
+    let unknownScript = """
+      const res = await iua.launchApp('com.tencent.xin', {expectForeground: true, timeoutMs: 300});
+      inspect({unverified: res.includes('FOREGROUND_UNVERIFIED'), pidMentioned: res.includes('pid=8153')});
+      """
+    let res3 = try await runSingleIuaScript(
+      sessionId: "test-iua-launch-unknown-webview",
+      script: unknownScript
+    ) { name, _ in
+      switch name {
+      case "app_launch":
+        return HarnessToolOutcome(output: "已启动 com.tencent.xin")
+      case "screen_ax_tree":
+        return HarnessToolOutcome(
+          output: "ForegroundApp: unknown (pid=8153)\nNative iOS Accessibility Tree (1 elements, 10ms, source=mock):\n[0] element \"公众号文章\""
+        )
+      default:
+        return HarnessToolOutcome(output: "ok")
+      }
+    }
+    XCTAssertFalse(res3.isError, "Expected unknown WebView foreground to return FOREGROUND_UNVERIFIED non-fatally, got: \(res3.output)")
+    XCTAssertTrue(res3.output.contains("\"unverified\": true"), "Expected FOREGROUND_UNVERIFIED in: \(res3.output)")
+    XCTAssertTrue(res3.output.contains("\"pidMentioned\": true"), "Expected pid=8153 in: \(res3.output)")
+    XCTAssertTrue(res3.output.contains("\"foreground\":null"), "Expected null foreground when AX is unknown, got: \(res3.output)")
+
+    // 4. Strict bundle ID matching rejects substring spoof (`com.tencent.xin.fake` != `com.tencent.xin`)
+    let spoofScript = """
+      await iua.launchApp('com.tencent.xin', {expectForeground: 'com.tencent.xin', timeoutMs: 300});
+      """
+    let res4 = try await runSingleIuaScript(
+      sessionId: "test-iua-launch-strict-bundle",
+      script: spoofScript
+    ) { name, _ in
+      switch name {
+      case "app_launch":
+        return HarnessToolOutcome(output: "已启动 com.tencent.xin")
+      case "screen_ax_tree":
+        return HarnessToolOutcome(
+          output: "ForegroundApp: com.tencent.xin.fake (\"FakeApp\", pid=900)\nNative iOS Accessibility Tree (1 elements, 10ms, source=mock):\n[0] text \"hi\""
+        )
+      default:
+        return HarnessToolOutcome(output: "ok")
+      }
+    }
+    XCTAssertTrue(res4.isError, "Expected substring spoof bundle ID to fail launch verification, got: \(res4.output)")
+    XCTAssertTrue(res4.output.contains("LAUNCH_VERIFY_FAILED"), "Expected LAUNCH_VERIFY_FAILED in: \(res4.output)")
   }
 
   /// Verifies role-prefixed & annotated AX queries (`searchfield "搜索"`, `[4] button "返回" @(51,82)`,
