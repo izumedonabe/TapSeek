@@ -951,6 +951,31 @@ final class HarnessController {
   private var runtimeGeneration: UInt64 = 0
   private var pendingRuntimeRebuild = false
   private var cancelWatchdogTask: Task<Void, Never>?
+  private var activeKeepAliveLease: String?
+
+  @discardableResult
+  private func acquireHarnessKeepAlive(title: String, subtitle: String) -> String {
+    if let existing = activeKeepAliveLease {
+      BackgroundKeepAlive.shared.updateStatus(title: title, subtitle: subtitle)
+      return existing
+    }
+    let lease = "harness-run-\(UUID().uuidString.prefix(8))"
+    activeKeepAliveLease = lease
+    BackgroundKeepAlive.shared.acquire(reason: lease, title: title, subtitle: subtitle)
+    return lease
+  }
+
+  private func takeHarnessKeepAliveLease() -> String? {
+    let lease = activeKeepAliveLease
+    activeKeepAliveLease = nil
+    return lease
+  }
+
+  private func releaseHarnessKeepAliveNow() {
+    if let lease = takeHarnessKeepAliveLease() {
+      BackgroundKeepAlive.shared.release(reason: lease)
+    }
+  }
   private var pendingImagesByMessageId: [UUID: [HarnessAttachedImage]] = [:]
   private var pendingRawImagesByMessageId: [UUID: [Data]] = [:]
   private var activeApprovalGeneration: UInt64 = 0
@@ -1435,10 +1460,14 @@ final class HarnessController {
     }
 
     AgentPiPHUD.shared.stop()
+    let lease = takeHarnessKeepAliveLease()
     if AgentBridgeMonitor.shared.isLiveActivityRunning {
-      AgentBridgeMonitor.shared.finishLocalRun(success: false, summary: "已切换至 MCP 服务模式")
+      AgentBridgeMonitor.shared.finishLocalRun(success: false, summary: "已切换至 MCP 服务模式") {
+        if let lease { BackgroundKeepAlive.shared.release(reason: lease) }
+      }
+    } else if let lease {
+      BackgroundKeepAlive.shared.release(reason: lease)
     }
-    BackgroundKeepAlive.shared.release(reason: "harness-run")
   }
 
   func persistDefaults() {
@@ -1780,7 +1809,7 @@ final class HarnessController {
     if isRunning || AgentBridgeMonitor.shared.isLiveActivityRunning {
       AgentBridgeMonitor.shared.stopLiveActivity()
     }
-    BackgroundKeepAlive.shared.release(reason: "harness-run")
+    releaseHarnessKeepAliveNow()
     AgentPiPHUD.shared.stop()
     pendingImagesByMessageId.removeAll()
     pendingRawImagesByMessageId.removeAll()
@@ -2312,9 +2341,9 @@ final class HarnessController {
     releaseScreenControlIfNeeded()
     if actions.isEmpty {
       runtime?.cancel()
-      AgentBridgeMonitor.shared.finishLocalRun(success: false, summary: "已手动停止") { [weak self] in
-        guard self?.runCoordinator.isRunning != true else { return }
-        BackgroundKeepAlive.shared.release(reason: "harness-run")
+      let lease = takeHarnessKeepAliveLease()
+      AgentBridgeMonitor.shared.finishLocalRun(success: false, summary: "已手动停止") {
+        if let lease { BackgroundKeepAlive.shared.release(reason: lease) }
       }
     } else {
       AgentBridgeMonitor.shared.updateLocalPhase("正在停止…")
@@ -2595,17 +2624,18 @@ final class HarnessController {
       isRunning = runCoordinator.isRunning
       if running {
         let title = activeSession.title.isEmpty ? "TapSeek" : activeSession.title
-        BackgroundKeepAlive.shared.acquire(reason: "harness-run", title: title, subtitle: "正在规划步骤…")
+        _ = acquireHarnessKeepAlive(title: title, subtitle: "正在规划步骤…")
       } else {
         clearAllConfirmations(notifyRuntime: false)
         livePhaseText = runCoordinator.phase.statusLabel
         releaseScreenControlIfNeeded()
-        let ok = completedTurnBeforeDrain?.status != .error && completedTurnBeforeDrain?.status != .aborted
         let finalText = completedTurnBeforeDrain?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let ok = completedTurnBeforeDrain?.status == .completed
+          || (completedTurnBeforeDrain?.status == .streaming && !finalText.isEmpty)
         if !runCoordinator.isRunning {
-          AgentBridgeMonitor.shared.finishLocalRun(success: ok, summary: finalText) { [weak self] in
-            guard self?.runCoordinator.isRunning != true else { return }
-            BackgroundKeepAlive.shared.release(reason: "harness-run")
+          let lease = takeHarnessKeepAliveLease()
+          AgentBridgeMonitor.shared.finishLocalRun(success: ok, summary: finalText) {
+            if let lease { BackgroundKeepAlive.shared.release(reason: lease) }
           }
         }
         let waiters = turnCompletionWaiters
@@ -2638,7 +2668,7 @@ final class HarnessController {
       let existingSteps = activeSession.planItems.map(\.title)
       let firstActive = activeSession.planItems.firstIndex(where: { $0.status == .inProgress })
         ?? activeSession.planItems.firstIndex(where: { $0.status == .pending }) ?? 0
-      BackgroundKeepAlive.shared.acquire(reason: "harness-run", title: title, subtitle: "正在分析任务…")
+      _ = acquireHarnessKeepAlive(title: title, subtitle: "正在分析任务…")
       AgentBridgeMonitor.shared.beginLocalRun(
         goal: title, existingSteps: existingSteps, existingIndex: firstActive)
     case .stepStarted(_, let step):
@@ -2655,7 +2685,9 @@ final class HarnessController {
     case .reasoningDelta(let delta):
       if reasoningStartedAt == nil {
         reasoningStartedAt = Date()
-        AgentBridgeMonitor.shared.updateLocalPhase("深度思考中…")
+        if !AgentBridgeMonitor.shared.liveAction.contains("第") {
+          AgentBridgeMonitor.shared.updateLocalPhase("深度思考中…")
+        }
       }
       livePhaseText = "思考中…"
       var latestReasoning = ""
@@ -2806,16 +2838,15 @@ final class HarnessController {
       if !snap.todos.isEmpty {
         activeSession.planItems = snap.todos
         if runCoordinator.isRunning {
-          let doneCount = snap.todos.filter { $0.status == .done }.count
           let firstActive = snap.todos.firstIndex(where: { $0.status == .inProgress })
             ?? snap.todos.firstIndex(where: { $0.status == .pending })
             ?? max(0, snap.todos.count - 1)
-          let status = doneCount == snap.todos.count ? "completed" : "running"
+          // Keep Live Activity in "running" until `finishLocalRun` confirms the entire run completed.
           AgentBridgeMonitor.shared.publishLocalPlan(
-            goal: activeSession.title.isEmpty ? "DeepSeek Harness" : activeSession.title,
+            goal: activeSession.title.isEmpty ? "TapSeek" : activeSession.title,
             steps: snap.todos.map(\.title),
             currentIndex: firstActive,
-            status: status
+            status: "running"
           )
         }
       }
@@ -2870,9 +2901,9 @@ final class HarnessController {
       clearAllConfirmations(notifyRuntime: false)
       releaseScreenControlIfNeeded()
       if !runCoordinator.isRunning {
-        AgentBridgeMonitor.shared.finishLocalRun(success: false, summary: message) { [weak self] in
-          guard self?.runCoordinator.isRunning != true else { return }
-          BackgroundKeepAlive.shared.release(reason: "harness-run")
+        let lease = takeHarnessKeepAliveLease()
+        AgentBridgeMonitor.shared.finishLocalRun(success: false, summary: message) {
+          if let lease { BackgroundKeepAlive.shared.release(reason: lease) }
         }
       }
       executeCoordinatorActions(actions, sessionId: sessionId, generation: generation)
@@ -2999,7 +3030,9 @@ final class HarnessController {
       let firstActive = parsed.firstIndex(where: { $0.status == .inProgress })
         ?? parsed.firstIndex(where: { $0.status == .pending })
         ?? max(0, parsed.count - 1)
-      let planStatus = (!parsed.isEmpty && doneCount == parsed.count) ? "completed" : "running"
+      let planStatus = runCoordinator.isRunning
+        ? "running"
+        : ((!parsed.isEmpty && doneCount == parsed.count) ? "completed" : "running")
       AgentBridgeMonitor.shared.publishLocalPlan(
         goal: activeSession.title.isEmpty ? "本机 Agent 任务" : activeSession.title,
         steps: parsed.map(\.title),
@@ -3374,27 +3407,15 @@ final class HarnessController {
       if policy == .readOnly {
         return HarnessToolOutcome(output: "当前为「仅只读」策略，已拦截按键。", isError: true)
       }
-      if keyName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "home" {
-        do {
-          try await screen.perform { backend in
-            try await backend.goHome()
-          }
-          axSnapshotStale = true
-          pipHUD.recordAction(title: "返回主屏幕", detail: "硬件 Home")
-          return HarnessToolOutcome(output: "已返回主屏幕")
-        } catch {
-          return HarnessToolOutcome(output: "返回主屏失败：\(error.localizedDescription)", isError: true)
-        }
-      }
-      guard let usage = HIDKeyMap.usage(for: keyName) else {
-        return HarnessToolOutcome(output: "不支持的按键名：\(keyName)", isError: true)
-      }
       do {
-        try await screen.perform { backend in
-          try await backend.pressKey(usage: usage)
+        let message = try await screen.perform { backend in
+          try await self.dispatchKey(
+            keyName,
+            backend: backend,
+            expectedSessionId: expectedSessionId,
+            expectedGeneration: expectedGeneration)
         }
-        axSnapshotStale = true
-        return HarnessToolOutcome(output: Self.keyResult(keyName, usage: usage))
+        return HarnessToolOutcome(output: message)
       } catch {
         return HarnessToolOutcome(output: "按键失败：\(error.localizedDescription)", isError: true)
       }
@@ -3823,6 +3844,42 @@ final class HarnessController {
     usage == 0x28 ? "已发送回车。请检查页面是否已经提交，勿重复提交。" : "已发送按键 \(name)"
   }
 
+  private func dispatchKey(
+    _ keyName: String,
+    backend: any ScreenAutomationBackend,
+    expectedSessionId: String?,
+    expectedGeneration: UInt64?
+  ) async throws -> String {
+    try Task.checkCancellation()
+    guard isExecutionContextValid(sessionId: expectedSessionId, generation: expectedGeneration) else {
+      throw DeviceIssue("操作已取消或会话已切换")
+    }
+    axSnapshotStale = true
+    if keyName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "home" {
+      try await backend.goHome()
+      pipHUD.recordAction(title: "返回主屏幕", detail: "硬件 Home")
+      return "已返回主屏幕"
+    }
+    guard let usage = HIDKeyMap.usage(for: keyName) else {
+      throw DeviceIssue("不支持的按键名：\(keyName)")
+    }
+    if usage == 0x28 && KeyboardSender.enabled && KeyboardSender.isKeyboardAlive() {
+      return try await KeyboardInputCoordinator.pressReturn(
+        backend: backend,
+        validateContext: {
+          try await MainActor.run {
+            try Task.checkCancellation()
+            guard self.isExecutionContextValid(sessionId: expectedSessionId, generation: expectedGeneration) else {
+              throw DeviceIssue("操作已取消或会话已切换")
+            }
+          }
+        }
+      )
+    }
+    try await backend.pressKey(usage: usage)
+    return Self.keyResult(keyName, usage: usage)
+  }
+
   private func executeSinglePipelineOp(
     op: String,
     step: [String: Any],
@@ -3893,15 +3950,11 @@ final class HarnessController {
         backend: backend, expectedSessionId: expectedSessionId, expectedGeneration: expectedGeneration)
     case "key":
       let keyName = (step["key"] as? String) ?? (step["name"] as? String) ?? ""
-      if keyName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "home" {
-        try await backend.goHome()
-        return "返回主屏"
-      }
-      guard let usage = HIDKeyMap.usage(for: keyName) else {
-        throw DeviceIssue("不支持的按键：\(keyName)")
-      }
-      try await backend.pressKey(usage: usage)
-      return Self.keyResult(keyName, usage: usage)
+      return try await dispatchKey(
+        keyName,
+        backend: backend,
+        expectedSessionId: expectedSessionId,
+        expectedGeneration: expectedGeneration)
     case "home":
       try await backend.goHome()
       return "返回主屏"
@@ -3998,7 +4051,7 @@ final class HarnessController {
     ]
     if KeyboardSender.enabled {
       lines.append(
-        "文本输入模式：TapSeek Keyboard（聚焦输入框后直接调用 iua.typeText 即可，TapSeek 会自动切换至 TapSeek Keyboard 并完成输入，无需手动反复点击地球键）。"
+        "文本输入模式：TapSeek Keyboard（聚焦输入框后直接调用 iua.typeText 即可，TapSeek 会自动切换至 TapSeek Keyboard 并完成输入，无需手动反复点击地球键；已确认目标页面/群聊且需要发送或提交时，可在同一脚本里紧接着调用 iua.pressKey(\"enter\") 并截屏验收；微信本地搜索等需看下拉联想的场景不要按回车）。"
       )
     }
     if !session.planItems.isEmpty {

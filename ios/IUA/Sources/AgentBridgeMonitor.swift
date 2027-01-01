@@ -109,7 +109,16 @@ final class AgentBridgeMonitor {
 
   private var sseTask: Task<Void, Never>?
   private var activeActivity: Activity<AgentActivityAttributes>?
-  private var activityOpTask: Task<Void, Never>?
+  private var activityDrainTask: Task<Void, Never>?
+  private var pendingActivitySnapshot: (
+    handle: SendableActivityHandle,
+    state: AgentActivityAttributes.ContentState,
+    alert: AlertConfiguration?
+  )?
+  private var pendingControlOps: [@Sendable () async -> Void] = []
+  private var cooldownSleepTask: Task<Void, Never>?
+  private var lastRoutinePushAt: Date = .distantPast
+  private var lastPushedState: AgentActivityAttributes.ContentState?
   private var autoDismissTask: Task<Void, Never>?
   private var finishBgTaskId: UIBackgroundTaskIdentifier = .invalid
   private var localRunEpoch: UInt64 = 0
@@ -175,6 +184,16 @@ final class AgentBridgeMonitor {
     let center = UNUserNotificationCenter.current()
     let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
     notificationsAuthorized = granted
+  }
+
+  private func requestNotificationPermissionIfNotDetermined() async {
+    let center = UNUserNotificationCenter.current()
+    let settings = await center.notificationSettings()
+    if settings.authorizationStatus == .notDetermined {
+      await requestNotificationPermissionIfNeeded()
+    } else {
+      notificationsAuthorized = settings.authorizationStatus == .authorized
+    }
   }
 
   func currentBridgeBaseURLString() -> String {
@@ -326,6 +345,9 @@ final class AgentBridgeMonitor {
     endFinishBackgroundTask()
     pendingThoughtSyncTask?.cancel()
     pendingThoughtSyncTask = nil
+    pendingActivitySnapshot = nil
+    lastPushedState = nil
+    lastRoutinePushAt = .distantPast
     let targetHandle = activeActivity.map(SendableActivityHandle.init)
     let extras = HostRuntime.supportsLiveActivities
       ? Activity<AgentActivityAttributes>.activities
@@ -338,7 +360,7 @@ final class AgentBridgeMonitor {
       currentPlan = nil
     }
     liveActivityStatusMessage = "灵动岛已关闭"
-    enqueueActivityOp {
+    enqueueControlOp {
       if let targetHandle {
         await targetHandle.end(nil, dismissalPolicy: .immediate)
       }
@@ -398,6 +420,8 @@ final class AgentBridgeMonitor {
   }
 
   private func handleSSEPayload(event: String, jsonString: String) {
+    // Isolate local Harness runs from remote bridge SSE updates so remote idle/state never clobbers local progress.
+    guard !isLocalRunActive else { return }
     guard let data = jsonString.data(using: .utf8),
       let decoded = try? JSONDecoder().decode(AgentBridgeStatePayload.self, from: data)
     else { return }
@@ -453,11 +477,64 @@ final class AgentBridgeMonitor {
     )
   }
 
-  private func enqueueActivityOp(_ op: @escaping @Sendable () async -> Void) {
-    let previous = activityOpTask
-    activityOpTask = Task {
-      await previous?.value
-      await op()
+  /// Single-writer coalescing activity dispatcher:
+  /// - Control ops (approvals, final state update, `end()`) run immediately in strict FIFO order.
+  /// - Routine state updates (phase / tool / plan) deduplicate against `lastPushedState` and enforce
+  ///   a global background cooldown (~1.5s) so ActivityKit / `chronod` never throttles or freezes.
+  private func startActivityDrainIfNeeded() {
+    guard activityDrainTask == nil else { return }
+    activityDrainTask = Task { @MainActor [weak self] in
+      while let self {
+        if !self.pendingControlOps.isEmpty {
+          let op = self.pendingControlOps.removeFirst()
+          await op()
+          continue
+        }
+        if self.pendingActivitySnapshot != nil {
+          let inBackground = UIApplication.shared.applicationState != .active
+          let minSpacing: TimeInterval = inBackground ? 1.5 : 0.4
+          let elapsed = Date().timeIntervalSince(self.lastRoutinePushAt)
+          if elapsed < minSpacing {
+            let waitMs = max(50, Int(((minSpacing - elapsed) * 1000.0).rounded()))
+            let sleeper = Task<Void, Never> { _ = try? await Task.sleep(for: .milliseconds(waitMs)) }
+            self.cooldownSleepTask = sleeper
+            await sleeper.value
+            self.cooldownSleepTask = nil
+            continue
+          }
+          guard let latest = self.pendingActivitySnapshot else { continue }
+          self.pendingActivitySnapshot = nil
+          if latest.alert == nil, latest.state == self.lastPushedState {
+            continue
+          }
+          self.lastPushedState = latest.state
+          self.lastRoutinePushAt = Date()
+          await latest.handle.update(
+            ActivityContent(state: latest.state, staleDate: nil),
+            alertConfiguration: latest.alert
+          )
+          continue
+        }
+        self.activityDrainTask = nil
+        return
+      }
+    }
+  }
+
+  private func enqueueControlOp(_ op: @escaping @Sendable () async -> Void) {
+    pendingControlOps.append(op)
+    cooldownSleepTask?.cancel()
+    startActivityDrainIfNeeded()
+  }
+
+  private func runControlOp(_ op: @escaping @Sendable () async -> Void) async {
+    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+      pendingControlOps.append {
+        await op()
+        cont.resume()
+      }
+      cooldownSleepTask?.cancel()
+      startActivityDrainIfNeeded()
     }
   }
 
@@ -497,14 +574,22 @@ final class AgentBridgeMonitor {
     } else {
       alertCfg = nil
     }
-    enqueueActivityOp {
-      await handle.update(
-        ActivityContent(state: nextState, staleDate: nil),
-        alertConfiguration: alertCfg
-      )
-      if let onCompleted {
-        await MainActor.run { onCompleted() }
+    if alertCfg != nil || onCompleted != nil {
+      pendingActivitySnapshot = nil
+      lastPushedState = nil
+      lastRoutinePushAt = .distantPast
+      enqueueControlOp {
+        await handle.update(
+          ActivityContent(state: nextState, staleDate: nil),
+          alertConfiguration: alertCfg
+        )
+        if let onCompleted {
+          await MainActor.run { onCompleted() }
+        }
       }
+    } else {
+      pendingActivitySnapshot = (handle: handle, state: nextState, alert: nil)
+      startActivityDrainIfNeeded()
     }
   }
 
@@ -596,6 +681,9 @@ final class AgentBridgeMonitor {
     endFinishBackgroundTask()
     pendingThoughtSyncTask?.cancel()
     pendingThoughtSyncTask = nil
+    // Also update `lastPushedState` cleanly when starting/ending runs.
+    lastPushedState = nil
+    lastRoutinePushAt = .distantPast
     runStartedAt = Date()
     liveAction = "分析指令并规划步骤…"
     liveThought = ""
@@ -621,6 +709,9 @@ final class AgentBridgeMonitor {
       )
     }
     ensureLiveActivityStarted()
+    Task { @MainActor [weak self] in
+      await self?.requestNotificationPermissionIfNotDetermined()
+    }
     let pipAutoEnabled = UserDefaults.standard.bool(forKey: AgentPiPHUD.autoEnableDefaultsKey)
     if pipAutoEnabled {
       let total = currentPlan?.steps.count ?? 0
@@ -656,8 +747,9 @@ final class AgentBridgeMonitor {
     }
   }
 
-  /// Streams the latest readable Agent thinking/output snippet to PiP immediately
-  /// and to Dynamic Island throttled at ~0.35s.
+  /// Streams the latest readable Agent thinking/output snippet to PiP immediately.
+  /// In background, only caches `liveThought` in memory (bundled into the next milestone push)
+  /// instead of firing standalone `Activity.update` calls, preserving `chronod` update budget.
   func updateLocalThought(_ rawSnippet: String) {
     guard isLocalRunActive else { return }
     let clean = Self.cleanThoughtSnippet(rawSnippet)
@@ -665,15 +757,17 @@ final class AgentBridgeMonitor {
     liveThought = clean
     AgentPiPHUD.shared.updateProgress(thought: clean)
 
+    guard UIApplication.shared.applicationState == .active else { return }
     let epoch = localRunEpoch
+    let minInterval: TimeInterval = 2.0
     let elapsed = Date().timeIntervalSince(lastThoughtSyncAt)
-    if elapsed >= 0.35 {
+    if elapsed >= minInterval {
       pendingThoughtSyncTask?.cancel()
       pendingThoughtSyncTask = nil
       lastThoughtSyncAt = Date()
       syncLiveActivity(alertTitle: nil, alertBody: nil)
     } else if pendingThoughtSyncTask == nil {
-      let waitMs = max(30, Int(((0.35 - elapsed) * 1000.0).rounded()))
+      let waitMs = max(100, Int(((minInterval - elapsed) * 1000.0).rounded()))
       pendingThoughtSyncTask = Task { @MainActor [weak self] in
         try? await Task.sleep(for: .milliseconds(waitMs))
         guard !Task.isCancelled, let self, self.isLocalRunActive, self.localRunEpoch == epoch else {
@@ -702,6 +796,7 @@ final class AgentBridgeMonitor {
   }
 
   func recordLocalToolStarted(stepTitle: String, liveSummary: String) {
+    guard isLocalRunActive else { return }
     autoDismissTask?.cancel()
     autoDismissTask = nil
     liveAction = liveSummary
@@ -738,10 +833,30 @@ final class AgentBridgeMonitor {
   func recordLocalToolFinished(succeeded: Bool) {
     guard isLocalRunActive else { return }
     liveAction = succeeded ? "整理结果并规划下一步…" : "调整方案重试…"
-    syncLiveActivity(alertTitle: nil, alertBody: nil)
+    // Update PiP immediately; skip redundant Live Activity push in background because the next
+    // step/tool milestone fires immediately after and saves ActivityKit background budget.
+    if UIApplication.shared.applicationState == .active || !succeeded {
+      syncLiveActivity(alertTitle: nil, alertBody: nil)
+    }
     syncPiPHUD()
   }
 
+  private func postFallbackCompletionNotification(success: Bool) {
+    guard notificationsAuthorized else { return }
+    let content = UNMutableNotificationContent()
+    content.title = success ? "TapSeek 任务已完成" : "TapSeek 已停止执行"
+    content.body = success ? "任务已完成，点击查看结果。" : "任务已停止，点击查看状态。"
+    content.sound = .default
+    let request = UNNotificationRequest(identifier: "iua-run-complete", content: content, trigger: nil)
+    UNUserNotificationCenter.current().add(request)
+  }
+
+  /// Finalizes a local Harness run with terminal priority:
+  /// 1. Drops any queued non-urgent thought updates immediately.
+  /// 2. Awaits `activity.update(finalState, alert)` so Dynamic Island flips to green "已完成" immediately.
+  /// 3. Holds display briefly (~4s in background, ~2.5s in foreground; skipped if background time is low).
+  /// 4. Awaits `activity.end(finalState, dismissalPolicy: .immediate)` BEFORE invoking `onActivityUpdated`
+  ///    so per-run `BackgroundKeepAlive` lease stays alive until the Dynamic Island has cleanly exited.
   func finishLocalRun(
     success: Bool,
     summary: String = "",
@@ -751,6 +866,12 @@ final class AgentBridgeMonitor {
     isLocalRunActive = false
     pendingThoughtSyncTask?.cancel()
     pendingThoughtSyncTask = nil
+    pendingActivitySnapshot = nil
+    lastPushedState = nil
+    lastRoutinePushAt = .distantPast
+    autoDismissTask?.cancel()
+    autoDismissTask = nil
+    endFinishBackgroundTask()
     AgentPiPHUD.shared.stop()
 
     let cleanSummary = Self.cleanThoughtSnippet(summary)
@@ -782,75 +903,100 @@ final class AgentBridgeMonitor {
     }
 
     let inBackground = UIApplication.shared.applicationState != .active
-    let alertTitle: String? = (inBackground || success) ? (success ? "TapSeek 任务已完成" : "TapSeek 已停止执行") : nil
-    let alertBody: String? = alertTitle != nil
-      ? (cleanSummary.isEmpty ? (currentPlan?.goal ?? "点击查看结果") : cleanSummary)
-      : nil
-
-    // 1. Immediately push the serialized "completed"/"failed" state (with Dynamic Island expansion alert)
-    //    and notify caller once delivered so BackgroundKeepAlive never suspends before chronod receives it.
-    syncLiveActivity(
-      alertTitle: nil,
-      alertBody: alertBody,
-      customAlertTitle: alertTitle,
-      onCompleted: onActivityUpdated
-    )
-
-    // 2. Hold a lightweight iOS background task while the Dynamic Island displays the green
-    //    "已完成" state, then end the Live Activity (keeping the completed card on Lock Screen briefly).
-    autoDismissTask?.cancel()
-    endFinishBackgroundTask()
-    let delaySeconds = success ? 12 : 5
     let finalState = buildActivityState()
+    guard let target = reconcileActivities(endStale: false) else {
+      if inBackground {
+        postFallbackCompletionNotification(success: success)
+      }
+      if currentPlan?.plan_id == "local-harness" {
+        currentPlan = nil
+      }
+      onActivityUpdated?()
+      return
+    }
 
+    let targetID = target.id
+    let targetHandle = SendableActivityHandle(activity: target)
+    // Privacy-safe completion alert: never put raw chat/group/message text on Lock Screen or Banner.
+    let alertCfg: AlertConfiguration? = inBackground
+      ? AlertConfiguration(
+        title: LocalizedStringResource(stringLiteral: success ? "TapSeek 任务已完成" : "TapSeek 已停止执行"),
+        body: LocalizedStringResource(stringLiteral: success ? "任务已完成，点击查看结果。" : "任务已停止，点击查看状态。"),
+        sound: .default
+      )
+      : nil
+    let displaySeconds: Double = inBackground ? (success ? 4.0 : 3.0) : (success ? 2.5 : 2.0)
+
+    var skipWaitDueToExpiration = false
     finishBgTaskId = UIApplication.shared.beginBackgroundTask(withName: "iua-live-activity-finish") {
       [weak self] in
-      Task { @MainActor in
+      Task { @MainActor [weak self] in
         guard let self, self.localRunEpoch == finishEpoch else { return }
+        skipWaitDueToExpiration = true
         self.autoDismissTask?.cancel()
-        self.autoDismissTask = nil
-        self.endLiveActivityWithFinalState(finalState, lockScreenStaySeconds: success ? 45 : 15)
-        self.endFinishBackgroundTask()
       }
     }
 
     autoDismissTask = Task { @MainActor [weak self] in
-      try? await Task.sleep(for: .seconds(delaySeconds))
-      guard !Task.isCancelled, let self, self.localRunEpoch == finishEpoch else { return }
-      self.endLiveActivityWithFinalState(finalState, lockScreenStaySeconds: success ? 45 : 15)
-      self.autoDismissTask = nil
-      self.endFinishBackgroundTask()
-    }
-  }
+      guard let self else {
+        onActivityUpdated?()
+        return
+      }
+      // 1. Push terminal state + Dynamic Island expansion alert and wait for ActivityKit delivery.
+      await self.runControlOp {
+        await targetHandle.update(
+          ActivityContent(state: finalState, staleDate: nil),
+          alertConfiguration: alertCfg
+        )
+      }
 
-  private func endLiveActivityWithFinalState(
-    _ finalState: AgentActivityAttributes.ContentState,
-    lockScreenStaySeconds: TimeInterval
-  ) {
-    let targetHandle = activeActivity.map(SendableActivityHandle.init)
-    let extras = HostRuntime.supportsLiveActivities
-      ? Activity<AgentActivityAttributes>.activities
-        .filter { $0.id != activeActivity?.id }
-        .map(SendableActivityHandle.init)
-      : []
-    activeActivity = nil
-    isLiveActivityRunning = false
-    if currentPlan?.plan_id == "local-harness" {
-      currentPlan = nil
-    }
-    guard targetHandle != nil || !extras.isEmpty else { return }
-    let dismissal: ActivityUIDismissalPolicy =
-      lockScreenStaySeconds > 0
-      ? .after(Date().addingTimeInterval(lockScreenStaySeconds))
-      : .immediate
-    enqueueActivityOp {
-      let finalContent = ActivityContent(state: finalState, staleDate: nil)
-      if let targetHandle {
-        await targetHandle.end(finalContent, dismissalPolicy: dismissal)
+      guard self.localRunEpoch == finishEpoch else {
+        self.endFinishBackgroundTask()
+        onActivityUpdated?()
+        return
       }
-      for extra in extras {
-        await extra.end(finalContent, dismissalPolicy: .immediate)
+
+      // 2. Keep green "已完成" visible briefly when background time permits; skip if expiring.
+      let bgRemaining = UIApplication.shared.backgroundTimeRemaining
+      let canSleep = !skipWaitDueToExpiration
+        && (!inBackground || bgRemaining == .greatestFiniteMagnitude || bgRemaining > displaySeconds + 2.0)
+      if canSleep {
+        try? await Task.sleep(for: .seconds(displaySeconds))
       }
+
+      guard self.localRunEpoch == finishEpoch else {
+        self.endFinishBackgroundTask()
+        onActivityUpdated?()
+        return
+      }
+
+      // 3. End Activity immediately and AWAIT completion before releasing BackgroundKeepAlive lease.
+      let extras = HostRuntime.supportsLiveActivities
+        ? Activity<AgentActivityAttributes>.activities
+          .filter { $0.id != targetID }
+          .map(SendableActivityHandle.init)
+        : []
+      if self.activeActivity?.id == targetID {
+        self.activeActivity = nil
+      }
+      self.isLiveActivityRunning = self.activeActivity != nil
+      if self.currentPlan?.plan_id == "local-harness" {
+        self.currentPlan = nil
+      }
+
+      await self.runControlOp {
+        let finalContent = ActivityContent(state: finalState, staleDate: nil)
+        await targetHandle.end(finalContent, dismissalPolicy: .immediate)
+        for extra in extras {
+          await extra.end(finalContent, dismissalPolicy: .immediate)
+        }
+      }
+
+      if self.localRunEpoch == finishEpoch {
+        self.autoDismissTask = nil
+      }
+      self.endFinishBackgroundTask()
+      onActivityUpdated?()
     }
   }
 

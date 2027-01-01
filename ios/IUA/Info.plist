@@ -5,6 +5,7 @@
 <key>CFBundleName</key><string>TapSeek</string>
 <key>CFBundleDisplayName</key><string>TapSeek</string>
 <key>NSSupportsLiveActivities</key><true/>
+<key>NSSupportsLiveActivitiesFrequentUpdates</key><true/>
 <key>INAlternativeAppNames</key><array>
 <dict>
 <key>INAlternativeAppName</key><string>Agent</string>
