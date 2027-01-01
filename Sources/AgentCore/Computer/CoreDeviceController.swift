@@ -350,6 +350,56 @@ public enum KeyboardSwitcherResolver {
     }
   }
 
+  /// Returns `true` when the AX snapshot visibly displays an iOS system keyboard
+  /// (e.g. `UIKeyboardLayoutStar` or >= 6 visible character keys in the lower half of the screen).
+  public static func isSystemKeyboardVisible(in snapshot: AXTreeSnapshot) -> Bool {
+    let rootW = snapshot.root_w
+    let rootH = snapshot.root_h
+    var visibleCharKeys = 0
+    for el in snapshot.elements {
+      guard el.visible != false else { continue }
+      let labelLower = el.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let captionLower = el.caption.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let classLower = (el.class_name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if labelLower.contains("uikeyboardlayoutstar") || captionLower.contains("uikeyboardlayoutstar")
+        || classLower.contains("uikeyboardlayoutstar") || classLower.contains("uikeyboardlayout")
+      {
+        return true
+      }
+      let roleLower = el.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if roleLower == "key", !isGlobeKey(el) {
+        let idLower = el.identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if idLower == "dictation" || labelLower == "听写" || labelLower == "dictation" {
+          continue
+        }
+        if let frame = el.frame, let w = rootW, let h = rootH, w > 0, h > 0,
+          let center = frame.normalizedCenter(rootW: w, rootH: h)
+        {
+          if center.ny >= 0.55 { visibleCharKeys += 1 }
+        } else {
+          visibleCharKeys += 1
+        }
+        if visibleCharKeys >= 6 { return true }
+      }
+    }
+    return false
+  }
+
+  /// Returns `true` when a third-party keyboard extension host (`RemoteViewBridge`) or TapSeek
+  /// keyboard UI element (`iua.keyboard.*`) is visibly mounted in the AX snapshot.
+  public static func isRemoteCustomKeyboardVisible(in snapshot: AXTreeSnapshot) -> Bool {
+    snapshot.elements.contains { el in
+      guard el.visible != false else { return false }
+      let idLower = el.identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if idLower.hasPrefix("iua.keyboard.") { return true }
+      let labelLower = el.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let captionLower = el.caption.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let classLower = (el.class_name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      return labelLower.contains("remoteviewbridge") || captionLower.contains("remoteviewbridge")
+        || classLower.contains("remoteviewbridge") || classLower.contains("_uiremoteview")
+    }
+  }
+
   private static func rolePriority(_ role: String) -> Int {
     switch role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
     case "button", "key", "menuitem": return 3

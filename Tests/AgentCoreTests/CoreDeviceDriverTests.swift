@@ -445,4 +445,55 @@ final class CoreDeviceDriverTests: XCTestCase {
       XCTFail("Should reject menu lookup if foreground app changed")
     }
   }
+
+  func testKeyboardSwitcherResolverDetectsSystemVsRemoteKeyboard() {
+    let sysLayout = AXTreeElement(
+      index: 28, role: "element", label: "UIKeyboardLayoutStar Preview",
+      frame: AXElementFrame(x: 0, y: 580, w: 393, h: 272), visible: true, visible_known: true
+    )
+    let sysSnap = AXTreeSnapshot(
+      source: "native_ios_devicesapp", count: 1, elapsed_ms: 40, visuals_on: false,
+      text_tree: "", elements: [sysLayout],
+      app_pid: 1501, app_bundle_id: "com.tencent.xin", app_name: "微信",
+      root_w: 393, root_h: 852, root_frame_reliable: true
+    )
+    XCTAssertTrue(KeyboardSwitcherResolver.isSystemKeyboardVisible(in: sysSnap))
+    XCTAssertFalse(KeyboardSwitcherResolver.isRemoteCustomKeyboardVisible(in: sysSnap))
+
+    let qwertyKeys = ["Q", "W", "E", "R", "T", "Y"].enumerated().map { idx, ch in
+      AXTreeElement(
+        index: idx + 1, role: "key", label: ch,
+        frame: AXElementFrame(x: Double(idx) * 40, y: 610, w: 36, h: 42),
+        visible: true, visible_known: true
+      )
+    }
+    let qwertySnap = AXTreeSnapshot(
+      source: "native_ios_devicesapp", count: qwertyKeys.count, elapsed_ms: 40, visuals_on: false,
+      text_tree: "", elements: qwertyKeys,
+      app_pid: 1501, app_bundle_id: "com.tencent.xin", app_name: "微信",
+      root_w: 393, root_h: 852, root_frame_reliable: true
+    )
+    XCTAssertTrue(KeyboardSwitcherResolver.isSystemKeyboardVisible(in: qwertySnap))
+
+    let remoteBridge = AXTreeElement(
+      index: 15, role: "element", label: "RemoteViewBridge",
+      frame: AXElementFrame(x: 0, y: 600, w: 393, h: 252), visible: true, visible_known: true
+    )
+    let globe = AXTreeElement(
+      index: 16, role: "key", label: "下一个键盘", value: "简体拼音",
+      frame: AXElementFrame(x: 10, y: 790, w: 50, h: 44), visible: true, visible_known: true
+    )
+    let dictation = AXTreeElement(
+      index: 17, role: "key", label: "听写", identifier: "dictation",
+      frame: AXElementFrame(x: 330, y: 790, w: 50, h: 44), visible: true, visible_known: true
+    )
+    let remoteSnap = AXTreeSnapshot(
+      source: "native_ios_devicesapp", count: 3, elapsed_ms: 40, visuals_on: false,
+      text_tree: "", elements: [remoteBridge, globe, dictation],
+      app_pid: 1501, app_bundle_id: "com.tencent.xin", app_name: "微信",
+      root_w: 393, root_h: 852, root_frame_reliable: true
+    )
+    XCTAssertTrue(KeyboardSwitcherResolver.isRemoteCustomKeyboardVisible(in: remoteSnap))
+    XCTAssertFalse(KeyboardSwitcherResolver.isSystemKeyboardVisible(in: remoteSnap))
+  }
 }

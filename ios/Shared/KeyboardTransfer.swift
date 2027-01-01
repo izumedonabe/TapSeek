@@ -16,11 +16,28 @@ struct KeyboardAck: Codable, Equatable, Sendable {
   let documentID: String
   let timestamp: Date
   let hasFullAccess: Bool
+  let keyboardVisible: Bool?
+
+  init(
+    phase: Phase,
+    requestID: UUID?,
+    documentID: String,
+    timestamp: Date,
+    hasFullAccess: Bool,
+    keyboardVisible: Bool = true
+  ) {
+    self.phase = phase
+    self.requestID = requestID
+    self.documentID = documentID
+    self.timestamp = timestamp
+    self.hasFullAccess = hasFullAccess
+    self.keyboardVisible = keyboardVisible
+  }
 
   static let aliveWindow: TimeInterval = 2.5
 
   var isFreshAlive: Bool {
-    hasFullAccess && (-timestamp.timeIntervalSinceNow) >= -1.0
+    (keyboardVisible ?? true) && hasFullAccess && (-timestamp.timeIntervalSinceNow) >= -1.0
       && (-timestamp.timeIntervalSinceNow) <= Self.aliveWindow
   }
 
@@ -334,8 +351,12 @@ enum KeyboardSender {
       do { try FileManager.default.removeItem(at: url) }
       catch { print("IUA_KEYBOARD cleanup_failed") }
     }
-    if request == nil, let ack = KeyboardAck.read(), !ack.isFreshAlive || ack.phase != .alive {
-      KeyboardAck.clear()
+    if let ack = KeyboardAck.read() {
+      if request == nil && (!ack.isFreshAlive || ack.phase != .alive) {
+        KeyboardAck.clear()
+      } else if ack.keyboardVisible == false {
+        KeyboardAck.clear()
+      }
     }
   }
 

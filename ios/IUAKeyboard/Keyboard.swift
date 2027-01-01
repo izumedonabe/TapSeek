@@ -2,6 +2,9 @@ import UIKit
 
 final class Keyboard: UIInputViewController {
   private let status = UILabel()
+  private let nextButton = UIButton(type: .system)
+  private let returnButton = UIButton(type: .system)
+  private var lastReturnKeyType: UIReturnKeyType?
   private var polling: Task<Void, Never>?
   private var document: UUID?
   private var visibleSince = Date.distantFuture
@@ -12,24 +15,82 @@ final class Keyboard: UIInputViewController {
   override func viewDidLoad() {
     super.viewDidLoad()
     status.textAlignment = .center
-    status.font = .preferredFont(forTextStyle: .headline)
+    status.font = .preferredFont(forTextStyle: .subheadline)
+    status.textColor = .secondaryLabel
     status.numberOfLines = 2
     status.isAccessibilityElement = true
-    let next = UIButton(type: .system)
-    next.setTitle("切换键盘", for: .normal)
-    next.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
-    let stack = UIStackView(arrangedSubviews: [status, next])
+
+    var nextConfig = UIButton.Configuration.gray()
+    nextConfig.title = "切换键盘"
+    nextConfig.image = UIImage(systemName: "globe")
+    nextConfig.imagePadding = 6
+    nextConfig.cornerStyle = .medium
+    nextButton.configuration = nextConfig
+    nextButton.accessibilityIdentifier = "iua.keyboard.next"
+    nextButton.accessibilityLabel = "切换键盘"
+    nextButton.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
+
+    returnButton.accessibilityIdentifier = "iua.keyboard.return"
+    returnButton.addTarget(self, action: #selector(tapReturn), for: .touchUpInside)
+    updateReturnButton(force: true)
+
+    let buttonRow = UIStackView(arrangedSubviews: [nextButton, returnButton])
+    buttonRow.axis = .horizontal
+    buttonRow.distribution = .fillEqually
+    buttonRow.spacing = 10
+
+    let stack = UIStackView(arrangedSubviews: [status, buttonRow])
     stack.axis = .vertical
-    stack.distribution = .fillEqually
+    stack.spacing = 10
     stack.translatesAutoresizingMaskIntoConstraints = false
     view.addSubview(stack)
     NSLayoutConstraint.activate([
-      stack.topAnchor.constraint(equalTo: view.topAnchor),
-      stack.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-      stack.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-      stack.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+      stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 12),
+      stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+      stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+      stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
+      buttonRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
     ])
     show("等待 TapSeek 输入", id: "iua.keyboard.idle")
+  }
+
+  @objc private func tapReturn() {
+    textDocumentProxy.insertText("\n")
+  }
+
+  private static func returnKeySpec(for keyType: UIReturnKeyType) -> (title: String, prominent: Bool) {
+    switch keyType {
+    case .send: return ("发送", true)
+    case .search, .google, .yahoo: return ("搜索", true)
+    case .go: return ("前往", true)
+    case .done: return ("完成", true)
+    case .next: return ("下一项", false)
+    case .join: return ("加入", true)
+    case .route: return ("路线", true)
+    case .continue: return ("继续", true)
+    case .emergencyCall: return ("紧急呼叫", true)
+    case .default: return ("回车", false)
+    @unknown default: return ("回车", false)
+    }
+  }
+
+  private func updateReturnButton(force: Bool = false) {
+    let keyType = textDocumentProxy.returnKeyType ?? .default
+    guard force || lastReturnKeyType != keyType else { return }
+    lastReturnKeyType = keyType
+    let spec = Self.returnKeySpec(for: keyType)
+    var config = spec.prominent ? UIButton.Configuration.filled() : UIButton.Configuration.gray()
+    config.title = spec.title
+    config.image = UIImage(systemName: "return")
+    config.imagePadding = 6
+    config.cornerStyle = .medium
+    returnButton.configuration = config
+    returnButton.accessibilityLabel = spec.title
+  }
+
+  override func textDidChange(_ textInput: UITextInput?) {
+    super.textDidChange(textInput)
+    updateReturnButton()
   }
 
   private func show(_ text: String, id: String) {
@@ -54,10 +115,28 @@ final class Keyboard: UIInputViewController {
   override func viewWillDisappear(_ animated: Bool) {
     polling?.cancel()
     polling = nil
+    let sentID = consumed
+    let docID = currentDocumentID
+    let hadFullAccess = hasFullAccess
     document = nil
     armed = nil
+    consumed = nil
     visibleSince = .distantFuture
-    KeyboardAck.clear()
+    // Preserve `.sent` ack if the Return/text commit itself caused the host app to dismiss the
+    // keyboard (e.g. Safari/Search submit), marking `keyboardVisible: false` so `isFreshAlive` is false.
+    if let sentID, KeyboardTransfer.read()?.id == sentID {
+      KeyboardAck.write(
+        KeyboardAck(
+          phase: .sent,
+          requestID: sentID,
+          documentID: docID,
+          timestamp: Date(),
+          hasFullAccess: hadFullAccess,
+          keyboardVisible: false
+        ))
+    } else {
+      KeyboardAck.clear()
+    }
     super.viewWillDisappear(animated)
   }
 
@@ -70,6 +149,7 @@ final class Keyboard: UIInputViewController {
     visibleSince = Date()
     document = textDocumentProxy.documentIdentifier
     lastHeartbeatAt = .distantPast
+    updateReturnButton(force: true)
     if !hasFullAccess {
       show("请在系统设置开启「允许完全访问」", id: "iua.keyboard.no_access")
     } else if KeyboardTransfer.resolvedContainerURL == nil {
@@ -103,6 +183,7 @@ final class Keyboard: UIInputViewController {
   }
 
   private func receive() {
+    updateReturnButton()
     guard document == textDocumentProxy.documentIdentifier else {
       resetDocument()
       publishAliveIfNeeded(force: true)
@@ -168,7 +249,7 @@ final class Keyboard: UIInputViewController {
     armed = nil
     consumed = message.id
     textDocumentProxy.insertText(text)
-    show("已发送，请核对", id: message.sent)
+    show(text == "\n" ? "已发送回车，请核对" : "已发送，请核对", id: message.sent)
     lastHeartbeatAt = now
     KeyboardAck.write(
       KeyboardAck(

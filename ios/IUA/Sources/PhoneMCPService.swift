@@ -555,8 +555,24 @@ final class PhoneMCPService {
       guard let usage = HIDKeyMap.usage(for: keyName) else {
         throw DeviceIssue("不支持的按键：\(keyName)")
       }
-      try await connection.perform { backend in try await backend.pressKey(usage: usage) }
-      return .text("Pressed key: \(keyName)")
+      let useKeyboardReturn = usage == 0x28 && KeyboardSender.enabled && KeyboardSender.isKeyboardAlive()
+      let msg = try await connection.perform { backend in
+        if useKeyboardReturn {
+          return try await KeyboardInputCoordinator.pressReturn(
+            backend: backend,
+            validateContext: {
+              try await MainActor.run {
+                guard self.isRunning, self.serviceEpoch == expectedEpoch, !Task.isCancelled else {
+                  throw DeviceIssue("MCP 服务已停止，取消按键输入。")
+                }
+              }
+            }
+          )
+        }
+        try await backend.pressKey(usage: usage)
+        return "Pressed key: \(keyName)"
+      }
+      return .text(msg)
 
     case "iphone_home":
       axSnapshotStale = true
