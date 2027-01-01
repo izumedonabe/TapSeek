@@ -587,10 +587,67 @@ fn validate_direct_loopback_ip(raw: &str) -> Result<IpAddr, String> {
     Ok(ip)
 }
 
+fn missing_core_ddi_services(handshake: &RsdHandshake) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if !handshake
+        .services
+        .contains_key(AppServiceClient::rsd_service_name().as_ref())
+    {
+        missing.push("appservice");
+    }
+    if !handshake
+        .services
+        .contains_key(ScreenCaptureServiceClient::rsd_service_name().as_ref())
+    {
+        missing.push("screencapture");
+    }
+    missing
+}
+
+fn format_ddi_missing_error(missing: &[&str]) -> String {
+    format!("ddi_not_mounted(missing={})", missing.join(","))
+}
+
+async fn refresh_rsd_handshake(
+    adapter: &mut AdapterHandle,
+    rsd_port: u16,
+    budget: Duration,
+) -> Result<RsdHandshake, String> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let connect_left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let rsd_stream = tokio::time::timeout(connect_left, adapter.connect(rsd_port))
+        .await
+        .map_err(|_| "rsd_connect_timeout".to_string())?
+        .map_err(|e| format!("rsd_connect({e})"))?;
+    let hs_left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    tokio::time::timeout(hs_left, RsdHandshake::new(rsd_stream))
+        .await
+        .map_err(|_| "rsd_handshake_timeout".to_string())?
+        .map_err(|e| format!("rsd_handshake({e})"))
+}
+
+fn rsd_service_port(handshake: &RsdHandshake, name: &str) -> Option<u16> {
+    handshake.services.get(name).map(|s| s.port)
+}
+
+fn ax_service_ports_changed(old_hs: &RsdHandshake, new_hs: &RsdHandshake) -> bool {
+    const AX_SVC_NAMES: [&str; 2] = [
+        "com.apple.accessibility.axAuditDaemon.remoteserver",
+        "com.apple.instruments.dtservicehub",
+    ];
+    AX_SVC_NAMES
+        .iter()
+        .any(|name| rsd_service_port(old_hs, name) != rsd_service_port(new_hs, name))
+}
+
+fn is_connect_retryable_via_rsd_refresh(err: &IdeviceError) -> bool {
+    matches!(err, IdeviceError::ServiceNotFound) || is_idevice_broken_stream_error(err)
+}
+
 async fn establish_rsd_session(
     pairing_path: &str,
     target: TransportTarget,
-) -> Result<(AdapterHandle, RsdHandshake, u16), String> {
+) -> Result<(AdapterHandle, RsdHandshake, u16, u16), String> {
     let mut rpf = RpPairingFile::read_from_file(pairing_path)
         .await
         .map_err(|e| format!("read_pairing({e})"))?;
@@ -673,12 +730,24 @@ async fn establish_rsd_session(
         .map_err(|_| "rsd_connect_timeout".to_string())?
         .map_err(|e| format!("rsd_connect({e})"))?;
 
-    let handshake = tokio::time::timeout(Duration::from_secs(8), RsdHandshake::new(rsd_stream))
+    let mut handshake = tokio::time::timeout(Duration::from_secs(8), RsdHandshake::new(rsd_stream))
         .await
         .map_err(|_| "rsd_handshake_timeout".to_string())?
         .map_err(|e| format!("rsd_handshake({e})"))?;
 
-    Ok((adapter, handshake, tunnel_port))
+    if !missing_core_ddi_services(&handshake).is_empty() {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        // Propagate transport/timeout errors from refresh rather than misreporting them as missing DDI.
+        handshake = refresh_rsd_handshake(&mut adapter, rsd_port, Duration::from_secs(4)).await?;
+        let missing = missing_core_ddi_services(&handshake);
+        // Only fail fast at open time when BOTH core DDI services are absent (strong DDI-unmounted signal).
+        // If only one service is slow to register, allow session open and refresh on demand.
+        if missing.len() >= 2 {
+            return Err(format_ddi_missing_error(&missing));
+        }
+    }
+
+    Ok((adapter, handshake, tunnel_port, rsd_port))
 }
 
 struct SharedVideoState {
@@ -3860,6 +3929,7 @@ fn resolve_app_identity_from_procs(
 async fn run_session_loop(
     mut adapter: AdapterHandle,
     mut handshake: RsdHandshake,
+    rsd_port: u16,
     video_state: Arc<SharedVideoState>,
     mut rx: mpsc::UnboundedReceiver<SessionCmd>,
 ) -> Option<std_mpsc::Sender<()>> {
@@ -3875,6 +3945,26 @@ async fn run_session_loop(
     let mut remote_ax: Option<RemoteAxClient> = None;
     let mut ax_client: Option<PersistentAxClient> = None;
     let mut ax_visuals_dirty: bool = false;
+
+    async fn refresh_handshake_and_reset_stale(
+        adapter: &mut AdapterHandle,
+        handshake: &mut RsdHandshake,
+        rsd_port: u16,
+        screen_capture: &mut Option<ScreenCaptureServiceClient<Box<dyn ReadWrite>>>,
+        app_service: &mut Option<AppServiceClient<Box<dyn ReadWrite>>>,
+        remote_ax: &mut Option<RemoteAxClient>,
+        ax_client: &mut Option<PersistentAxClient>,
+    ) -> Result<(), String> {
+        let fresh = refresh_rsd_handshake(adapter, rsd_port, Duration::from_secs(3)).await?;
+        if ax_service_ports_changed(handshake, &fresh) {
+            *remote_ax = None;
+            *ax_client = None;
+        }
+        *screen_capture = None;
+        *app_service = None;
+        *handshake = fresh;
+        Ok(())
+    }
 
     async fn fetch_running_processes(
         app_service: &mut Option<AppServiceClient<Box<dyn ReadWrite>>>,
@@ -4196,16 +4286,90 @@ async fn run_session_loop(
             }
             SessionCmd::Screenshot(reply) => {
                 let res: Result<(Vec<u8>, u32, u32), SessionErr> = async {
-                    if screen_capture.is_none() {
-                        let sc =
-                            ScreenCaptureServiceClient::connect_rsd(&mut adapter, &mut handshake)
-                                .await
-                                .map_err(|e| classify_idevice_err("sc_connect", &e))?;
-                        screen_capture = Some(sc);
+                    for rsd_attempt in 0..2 {
+                        if screen_capture.is_none() {
+                            let connect_budget = if rsd_attempt == 0 {
+                                Duration::from_secs(4)
+                            } else {
+                                Duration::from_secs(3)
+                            };
+                            match tokio::time::timeout(
+                                connect_budget,
+                                ScreenCaptureServiceClient::connect_rsd(&mut adapter, &mut handshake),
+                            )
+                            .await
+                            {
+                                Ok(Ok(sc)) => screen_capture = Some(sc),
+                                Ok(Err(e))
+                                    if rsd_attempt == 0
+                                        && is_connect_retryable_via_rsd_refresh(&e) =>
+                                {
+                                    refresh_handshake_and_reset_stale(
+                                        &mut adapter,
+                                        &mut handshake,
+                                        rsd_port,
+                                        &mut screen_capture,
+                                        &mut app_service,
+                                        &mut remote_ax,
+                                        &mut ax_client,
+                                    )
+                                    .await
+                                    .map_err(|re| {
+                                        SessionErr::Transport(format!("sc_rsd_refresh({re})"))
+                                    })?;
+                                    let missing = missing_core_ddi_services(&handshake);
+                                    if missing.contains(&"screencapture") {
+                                        return Err(SessionErr::Semantic(
+                                            format_ddi_missing_error(&missing),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                Err(_) if rsd_attempt == 0 => {
+                                    refresh_handshake_and_reset_stale(
+                                        &mut adapter,
+                                        &mut handshake,
+                                        rsd_port,
+                                        &mut screen_capture,
+                                        &mut app_service,
+                                        &mut remote_ax,
+                                        &mut ax_client,
+                                    )
+                                    .await
+                                    .map_err(|re| {
+                                        SessionErr::Transport(format!("sc_rsd_refresh({re})"))
+                                    })?;
+                                    let missing = missing_core_ddi_services(&handshake);
+                                    if missing.contains(&"screencapture") {
+                                        return Err(SessionErr::Semantic(
+                                            format_ddi_missing_error(&missing),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                Ok(Err(IdeviceError::ServiceNotFound)) => {
+                                    let missing = missing_core_ddi_services(&handshake);
+                                    if !missing.is_empty() {
+                                        return Err(SessionErr::Semantic(
+                                            format_ddi_missing_error(&missing),
+                                        ));
+                                    }
+                                    return Err(classify_idevice_err(
+                                        "sc_connect",
+                                        &IdeviceError::ServiceNotFound,
+                                    ));
+                                }
+                                Ok(Err(e)) => return Err(classify_idevice_err("sc_connect", &e)),
+                                Err(_) => {
+                                    return Err(SessionErr::Transport("sc_connect_timeout".into()));
+                                }
+                            }
+                        }
+                        break;
                     }
                     let sc = screen_capture.as_mut().unwrap();
                     let png = tokio::time::timeout(
-                        Duration::from_secs(10),
+                        Duration::from_secs(4),
                         sc.take_screenshot(None, ImageFormat::Png),
                     )
                     .await
@@ -4437,16 +4601,86 @@ async fn run_session_loop(
                     }
                     let target_bundle = trimmed.to_string();
 
+                    let mut refreshed_rsd = false;
                     for attempt in 0..2 {
                         if app_service.is_none() {
-                            let svc = tokio::time::timeout(
-                                Duration::from_secs(6),
+                            match tokio::time::timeout(
+                                Duration::from_secs(4),
                                 AppServiceClient::connect_rsd(&mut adapter, &mut handshake),
                             )
                             .await
-                            .map_err(|_| SessionErr::Transport("app_svc_connect_timeout".into()))?
-                            .map_err(|e| classify_idevice_err("app_svc_connect", &e))?;
-                            app_service = Some(svc);
+                            {
+                                Ok(Ok(svc)) => app_service = Some(svc),
+                                Ok(Err(e))
+                                    if !refreshed_rsd
+                                        && is_connect_retryable_via_rsd_refresh(&e) =>
+                                {
+                                    refreshed_rsd = true;
+                                    refresh_handshake_and_reset_stale(
+                                        &mut adapter,
+                                        &mut handshake,
+                                        rsd_port,
+                                        &mut screen_capture,
+                                        &mut app_service,
+                                        &mut remote_ax,
+                                        &mut ax_client,
+                                    )
+                                    .await
+                                    .map_err(|re| {
+                                        SessionErr::Transport(format!("app_svc_rsd_refresh({re})"))
+                                    })?;
+                                    let missing = missing_core_ddi_services(&handshake);
+                                    if missing.contains(&"appservice") {
+                                        return Err(SessionErr::Semantic(
+                                            format_ddi_missing_error(&missing),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                Err(_) if !refreshed_rsd => {
+                                    refreshed_rsd = true;
+                                    refresh_handshake_and_reset_stale(
+                                        &mut adapter,
+                                        &mut handshake,
+                                        rsd_port,
+                                        &mut screen_capture,
+                                        &mut app_service,
+                                        &mut remote_ax,
+                                        &mut ax_client,
+                                    )
+                                    .await
+                                    .map_err(|re| {
+                                        SessionErr::Transport(format!("app_svc_rsd_refresh({re})"))
+                                    })?;
+                                    let missing = missing_core_ddi_services(&handshake);
+                                    if missing.contains(&"appservice") {
+                                        return Err(SessionErr::Semantic(
+                                            format_ddi_missing_error(&missing),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                Ok(Err(IdeviceError::ServiceNotFound)) => {
+                                    let missing = missing_core_ddi_services(&handshake);
+                                    if !missing.is_empty() {
+                                        return Err(SessionErr::Semantic(
+                                            format_ddi_missing_error(&missing),
+                                        ));
+                                    }
+                                    return Err(classify_idevice_err(
+                                        "app_svc_connect",
+                                        &IdeviceError::ServiceNotFound,
+                                    ));
+                                }
+                                Ok(Err(e)) => {
+                                    return Err(classify_idevice_err("app_svc_connect", &e));
+                                }
+                                Err(_) => {
+                                    return Err(SessionErr::Transport(
+                                        "app_svc_connect_timeout".into(),
+                                    ));
+                                }
+                            }
                         }
                         let svc = app_service.as_mut().unwrap();
                         let timeout_secs = if attempt == 0 { 10 } else { 8 };
@@ -4525,9 +4759,33 @@ async fn run_session_loop(
                     }
                 }
                 let res: Result<String, SessionErr> = async {
+                    let mut refreshed_rsd = false;
+                    if !handshake
+                        .services
+                        .contains_key(AppServiceClient::rsd_service_name().as_ref())
+                    {
+                        refreshed_rsd = true;
+                        refresh_handshake_and_reset_stale(
+                            &mut adapter,
+                            &mut handshake,
+                            rsd_port,
+                            &mut screen_capture,
+                            &mut app_service,
+                            &mut remote_ax,
+                            &mut ax_client,
+                        )
+                        .await
+                        .map_err(|e| {
+                            SessionErr::Transport(format!("list_apps_rsd_refresh({e})"))
+                        })?;
+                        let missing = missing_core_ddi_services(&handshake);
+                        if missing.contains(&"appservice") {
+                            return Err(SessionErr::Semantic(format_ddi_missing_error(&missing)));
+                        }
+                    }
                     let apps: Vec<AppListEntry> = if handshake_supports_stream_apps(&handshake) {
-                        tokio::time::timeout(
-                            Duration::from_secs(15),
+                        match tokio::time::timeout(
+                            Duration::from_secs(10),
                             stream_apps_via_rsd(
                                 &mut adapter,
                                 &handshake,
@@ -4539,22 +4797,111 @@ async fn run_session_loop(
                             ),
                         )
                         .await
-                        .map_err(|_| SessionErr::Transport("stream_apps_timeout".into()))?
-                        .map_err(|e| classify_idevice_err("stream_apps", &e))?
+                        {
+                            Ok(Ok(v)) => v,
+                            Ok(Err(e))
+                                if !refreshed_rsd && is_connect_retryable_via_rsd_refresh(&e) =>
+                            {
+                                refresh_handshake_and_reset_stale(
+                                    &mut adapter,
+                                    &mut handshake,
+                                    rsd_port,
+                                    &mut screen_capture,
+                                    &mut app_service,
+                                    &mut remote_ax,
+                                    &mut ax_client,
+                                )
+                                .await
+                                .map_err(|re| {
+                                    SessionErr::Transport(format!("stream_apps_rsd_refresh({re})"))
+                                })?;
+                                let missing = missing_core_ddi_services(&handshake);
+                                if missing.contains(&"appservice") {
+                                    return Err(SessionErr::Semantic(format_ddi_missing_error(
+                                        &missing,
+                                    )));
+                                }
+                                tokio::time::timeout(
+                                    Duration::from_secs(6),
+                                    stream_apps_via_rsd(
+                                        &mut adapter,
+                                        &handshake,
+                                        false,
+                                        true,
+                                        false,
+                                        false,
+                                        true,
+                                    ),
+                                )
+                                .await
+                                .map_err(|_| SessionErr::Transport("stream_apps_timeout".into()))?
+                                .map_err(|e| classify_idevice_err("stream_apps", &e))?
+                            }
+                            Ok(Err(e)) => return Err(classify_idevice_err("stream_apps", &e)),
+                            Err(_) => {
+                                return Err(SessionErr::Transport("stream_apps_timeout".into()));
+                            }
+                        }
                     } else {
                         let mut fetched: Option<Vec<AppListEntry>> = None;
                         for attempt in 0..2 {
                             if app_service.is_none() {
-                                let svc = tokio::time::timeout(
-                                    Duration::from_secs(6),
+                                match tokio::time::timeout(
+                                    Duration::from_secs(4),
                                     AppServiceClient::connect_rsd(&mut adapter, &mut handshake),
                                 )
                                 .await
-                                .map_err(|_| {
-                                    SessionErr::Transport("app_svc_connect_timeout".into())
-                                })?
-                                .map_err(|e| classify_idevice_err("app_svc_connect", &e))?;
-                                app_service = Some(svc);
+                                {
+                                    Ok(Ok(svc)) => app_service = Some(svc),
+                                    Ok(Err(e))
+                                        if !refreshed_rsd
+                                            && is_connect_retryable_via_rsd_refresh(&e) =>
+                                    {
+                                        refreshed_rsd = true;
+                                        refresh_handshake_and_reset_stale(
+                                            &mut adapter,
+                                            &mut handshake,
+                                            rsd_port,
+                                            &mut screen_capture,
+                                            &mut app_service,
+                                            &mut remote_ax,
+                                            &mut ax_client,
+                                        )
+                                        .await
+                                        .map_err(|re| {
+                                            SessionErr::Transport(format!(
+                                                "app_svc_rsd_refresh({re})"
+                                            ))
+                                        })?;
+                                        let missing = missing_core_ddi_services(&handshake);
+                                        if missing.contains(&"appservice") {
+                                            return Err(SessionErr::Semantic(
+                                                format_ddi_missing_error(&missing),
+                                            ));
+                                        }
+                                        continue;
+                                    }
+                                    Ok(Err(IdeviceError::ServiceNotFound)) => {
+                                        let missing = missing_core_ddi_services(&handshake);
+                                        if !missing.is_empty() {
+                                            return Err(SessionErr::Semantic(
+                                                format_ddi_missing_error(&missing),
+                                            ));
+                                        }
+                                        return Err(classify_idevice_err(
+                                            "app_svc_connect",
+                                            &IdeviceError::ServiceNotFound,
+                                        ));
+                                    }
+                                    Ok(Err(e)) => {
+                                        return Err(classify_idevice_err("app_svc_connect", &e));
+                                    }
+                                    Err(_) => {
+                                        return Err(SessionErr::Transport(
+                                            "app_svc_connect_timeout".into(),
+                                        ));
+                                    }
+                                }
                             }
                             let svc = app_service.as_mut().unwrap();
                             match tokio::time::timeout(
@@ -5460,11 +5807,17 @@ fn open_session_with_target(
                     .await
                     .unwrap_or_else(|_| Err("session_open_timeout".into()));
                 match result {
-                    Ok((adapter, handshake, tunnel_port)) => {
+                    Ok((adapter, handshake, tunnel_port, rsd_port)) => {
                         let services_count = handshake.services.len();
                         if ready_tx.send(Ok((services_count, tunnel_port))).is_ok() {
-                            return run_session_loop(adapter, handshake, video_for_thread, rx)
-                                .await;
+                            return run_session_loop(
+                                adapter,
+                                handshake,
+                                rsd_port,
+                                video_for_thread,
+                                rx,
+                            )
+                            .await;
                         }
                         None
                     }
@@ -6438,6 +6791,7 @@ mod tests {
             caption: "7".into(),
             identifier: "Seven".into(),
             actions: vec!["Activate".into()],
+            class_name: String::new(),
             frame: AxRect {
                 x: 21.36,
                 y: 526.384,
@@ -6445,6 +6799,7 @@ mod tests {
                 h: 88.0,
             },
             visible: true,
+            visible_known: true,
             depth: 4,
             interactive: true,
         };
@@ -6460,6 +6815,7 @@ mod tests {
             caption: "结果: 12".into(),
             identifier: String::new(),
             actions: vec![],
+            class_name: String::new(),
             frame: AxRect {
                 x: 0.0,
                 y: 100.0,
@@ -6467,6 +6823,7 @@ mod tests {
                 h: 80.0,
             },
             visible: false,
+            visible_known: true,
             depth: 2,
             interactive: false,
         };
@@ -6487,6 +6844,10 @@ mod tests {
         let svc_missing = IdeviceError::ServiceNotFound;
         assert!(is_idevice_semantic_error(&svc_missing));
         assert_eq!(classify_idevice_err("app_svc_connect", &svc_missing).code(), -6);
+        assert_eq!(
+            format_ddi_missing_error(&["appservice", "screencapture"]),
+            "ddi_not_mounted(missing=appservice,screencapture)"
+        );
 
         let eof_err = IdeviceError::UnexpectedResponse("HTTP/2 connection closed by peer".into());
         assert!(!is_idevice_semantic_error(&eof_err));
@@ -6980,6 +7341,7 @@ mod tests {
             caption: label.into(),
             identifier: String::new(),
             actions: vec!["Activate".into()],
+            class_name: String::new(),
             frame: AxRect {
                 x: 20.0,
                 y: 80.0 + (index as f64) * 50.0,
@@ -6987,6 +7349,7 @@ mod tests {
                 h: 44.0,
             },
             visible,
+            visible_known: true,
             depth: 2,
             interactive: role != "text",
         };
@@ -7137,6 +7500,7 @@ mod tests {
                 caption: label.into(),
                 identifier: String::new(),
                 actions: vec!["Activate".into()],
+                class_name: String::new(),
                 frame: AxRect {
                     x: 120.0,
                     y: 440.0,
@@ -7144,6 +7508,7 @@ mod tests {
                     h: 44.0,
                 },
                 visible,
+                visible_known: true,
                 depth: 2,
                 interactive,
             }

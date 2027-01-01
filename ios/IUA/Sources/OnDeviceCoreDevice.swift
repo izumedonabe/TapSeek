@@ -1480,8 +1480,12 @@ extension ScreenConnection {
               pairingPath: path, directIP: direct.host, rpPort: direct.rpPort)
           }.value
         } catch {
+          let desc = error.localizedDescription
+          if desc.contains("开发者镜像（DDI）") || desc.contains("ddi_not_mounted") {
+            throw DeviceIssue(desc)
+          }
           throw DeviceIssue(
-            "本地环回直连 \(direct.host):\(direct.rpPort) 失败（\(error.localizedDescription)），请确认系统 TUN 本地回环已开启且配对文件有效。"
+            "本地环回直连 \(direct.host):\(direct.rpPort) 失败（\(desc)），请确认系统 TUN 本地回环已开启且配对文件有效。"
           )
         }
         if Task.isCancelled { return (live, false) }
@@ -1505,8 +1509,12 @@ extension ScreenConnection {
             try LiveCoreDeviceBackend(pairingPath: path, rpLocalPort: port)
           }.value
         } catch {
+          let desc = error.localizedDescription
+          if desc.contains("开发者镜像（DDI）") || desc.contains("ddi_not_mounted") {
+            throw DeviceIssue(desc)
+          }
           throw DeviceIssue(
-            "WireGuard 往返正常。CoreDevice 连接失败（\(error.localizedDescription)），请检查配对文件与透传端口范围（49152–65535）。"
+            "WireGuard 往返正常。CoreDevice 连接失败（\(desc)），请检查配对文件与透传端口范围（49152–65535）。"
           )
         }
         if Task.isCancelled { return (live, false) }

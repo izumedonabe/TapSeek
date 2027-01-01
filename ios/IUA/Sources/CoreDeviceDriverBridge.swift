@@ -182,6 +182,14 @@ import Foundation
     GlobalHEVCBridge.shared.feed(ptr, len)
   }
 
+  func iuaFormatCoreDeviceDetail(_ detail: String) -> String {
+    let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.contains("ddi_not_mounted") {
+      return "开发者服务尚未就绪，可能是开发者镜像（DDI）未挂载。请稍后重试；若重启手机后持续出现，请用数据线连接一次 Mac（打开 Xcode 或运行 devicectl）重新挂载后再重连。"
+    }
+    return trimmed
+  }
+
   /// Live on-device `ScreenAutomationBackend` backed by the persistent Rust `CoreDeviceSessionHandle`.
   final class LiveCoreDeviceBackend: ScreenAutomationBackend, @unchecked Sendable {
     private let lock = NSLock()
@@ -194,9 +202,13 @@ import Foundation
       guard let h = pairingPath.withCString({ pp in
         cdSessionOpen(pp, rpLocalPort, iuaForwardTrampoline)
       }) else {
-        let detail = iuaLastCoreDeviceError()
-        if !detail.isEmpty {
-          throw DeviceIssue("CoreDevice 建链失败（\(detail)）")
+        let raw = iuaLastCoreDeviceError()
+        if !raw.isEmpty {
+          let formatted = iuaFormatCoreDeviceDetail(raw)
+          if raw.contains("ddi_not_mounted") {
+            throw DeviceIssue(formatted)
+          }
+          throw DeviceIssue("CoreDevice 建链失败（\(formatted)）")
         }
         throw ComputerError.unavailable
       }
@@ -212,9 +224,13 @@ import Foundation
           cdSessionOpenDirect(pp, ip, rpPort)
         }
       }) else {
-        let detail = iuaLastCoreDeviceError()
-        if !detail.isEmpty {
-          throw DeviceIssue("CoreDevice 直连建链失败（\(detail)）")
+        let raw = iuaLastCoreDeviceError()
+        if !raw.isEmpty {
+          let formatted = iuaFormatCoreDeviceDetail(raw)
+          if raw.contains("ddi_not_mounted") {
+            throw DeviceIssue(formatted)
+          }
+          throw DeviceIssue("CoreDevice 直连建链失败（\(formatted)）")
         }
         throw ComputerError.unavailable
       }
@@ -250,7 +266,7 @@ import Foundation
       case -6:
         let msg = detail.isEmpty
           ? "系统服务拒绝请求（\(op), rc=-6），请检查应用包名或参数。"
-          : detail
+          : iuaFormatCoreDeviceDetail(detail)
         throw DeviceIssue(msg)
       case -7:
         let msg = detail.isEmpty
